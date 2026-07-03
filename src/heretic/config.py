@@ -154,6 +154,51 @@ class Settings(BaseSettings):
         ),
     )
 
+    ara_trajectory_steps: PositiveInt = Field(
+        default=1,
+        description=(
+            "Number of generation steps to run when capturing module I/O for ARA. "
+            "A value of 1 is sufficient for most models since hooks extract last-position activations."
+        ),
+    )
+
+    ara_convergence_threshold: float = Field(
+        default=1e-6,
+        description=(
+            "L-BFGS early stopping threshold for ARA. If the loss between consecutive optimizer "
+            "steps changes by less than this value, the optimization is considered converged and "
+            "remaining steps are skipped. Set to 0 to disable early stopping."
+        ),
+    )
+
+    ara_eval_prompts: PositiveInt | None = Field(
+        default=None,
+        description=(
+            "Number of bad evaluation prompts to use for refusal counting during ARA trials. "
+            "Uses a subset for faster evaluation; the count is scaled proportionally. "
+            "If None, all bad evaluation prompts are used."
+        ),
+    )
+
+    ara_kl_prune_factor: float = Field(
+        default=0.0,
+        description=(
+            "Early pruning factor for ARA trials. If > 0, trials with KL divergence exceeding "
+            "best_kl * ara_kl_prune_factor are pruned before the expensive refusal counting step. "
+            "A value of 3.0 means trials with KL > 3x the best observed KL are skipped. "
+            "Set to 0 to disable pruning."
+        ),
+    )
+
+    eval_batch_size: NonNegativeInt = Field(
+        default=0,
+        description=(
+            "Batch size to use for evaluation (logprobs and refusal counting). "
+            "If 0, uses the same value as batch_size. Evaluation does not store activations, "
+            "so larger batches can improve throughput."
+        ),
+    )
+
     dtypes: list[str] = Field(
         default=[
             # In practice, "auto" almost always means bfloat16.

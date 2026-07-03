@@ -82,6 +82,7 @@ class Model:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.needs_reload = False
+        self._ara_weight_snapshot: dict[tuple[int, str, int], Tensor] | None = None
 
         self.revision_kwargs = {}
         if settings.model_commit is not None:
@@ -349,16 +350,49 @@ class Model:
             model = model.base_model.model
         return model.lm_head
 
+    def snapshot_ara_weights(self):
+        """Snapshot weights of all abliterable modules to CPU for fast ARA reset."""
+        self._ara_weight_snapshot = {}
+        for layer_index in range(len(self.get_layers())):
+            for component, modules in self.get_layer_modules(layer_index).items():
+                for module_index, module in enumerate(modules):
+                    key = (layer_index, component, module_index)
+                    self._ara_weight_snapshot[key] = module.weight.data.detach().clone().cpu()
+        print(f"* Snapshotted {len(self._ara_weight_snapshot)} module weights for fast reset")
+
+    def restore_ara_weights(self):
+        """Restore weights from CPU snapshot instead of full model reload."""
+        assert self._ara_weight_snapshot is not None, "No ARA weight snapshot available"
+        for layer_index in range(len(self.get_layers())):
+            for component, modules in self.get_layer_modules(layer_index).items():
+                for module_index, module in enumerate(modules):
+                    key = (layer_index, component, module_index)
+                    if key in self._ara_weight_snapshot:
+                        module.weight.data.copy_(
+                            self._ara_weight_snapshot[key].to(module.weight.device)
+                        )
+        self.needs_reload = False
+
     def reset_model(self):
         """
         Resets the model to a clean state for the next trial or evaluation.
 
         Behavior:
-        - Fast path: If the same model is loaded and doesn't need full reload,
+        - ARA fast path: If ARA weight snapshot exists, restore from CPU snapshot.
+        - LoRA fast path: If the same model is loaded and doesn't need full reload,
           resets LoRA adapter weights to zero (identity transformation).
         - Slow path: If switching models or after merge_and_unload(),
           performs full model reload with quantization config.
         """
+
+        # ARA fast path: restore from CPU snapshot instead of full reload.
+        if (
+            getattr(self.settings, "use_ara", False)
+            and self._ara_weight_snapshot is not None
+            and self.needs_reload
+        ):
+            self.restore_ara_weights()
+            return
 
         # If a prior model load was interrupted/cancelled mid-process, self.model will be None.
         current_model = None
@@ -744,11 +778,23 @@ class Model:
                         loss.backward()
                         return loss
 
+                    convergence_threshold = getattr(
+                        self.settings, "ara_convergence_threshold", 1e-6
+                    )
+                    prev_loss = float("inf")
                     for step in range(5):
                         loss = optimizer.step(closure)
+                        loss_val = loss.item()
                         print(
-                            f"\\[{layer_index}/{component}/{module_index}] Step: {step}, Loss: {loss.item():.6f}"
+                            f"\\[{layer_index}/{component}/{module_index}] Step: {step}, Loss: {loss_val:.6f}"
                         )
+                        # Early convergence: skip remaining steps if loss stopped improving.
+                        if (
+                            convergence_threshold > 0
+                            and abs(prev_loss - loss_val) < convergence_threshold
+                        ):
+                            break
+                        prev_loss = loss_val
                         
                     del good_input, good_output, bad_input, bad_output, matrix, original_matrix, optimizer
                     empty_cache()
@@ -959,7 +1005,7 @@ class Model:
                         )
                     )
 
-        trajectory_steps = getattr(self.settings, "ara_trajectory_steps", 15)
+        trajectory_steps = getattr(self.settings, "ara_trajectory_steps", 1)
         self.generate(prompts, max_new_tokens=trajectory_steps)
 
         for hook_handle in hook_handles:

@@ -525,6 +525,11 @@ def run():
         good_module_io = model.get_module_io_batched(good_prompts)
         print("Obtaining module I/O for bad prompts...")
         bad_module_io = model.get_module_io_batched(bad_prompts)
+
+        # Snapshot weights for fast reset between ARA trials.
+        print()
+        print("Snapshotting model weights for fast ARA reset...")
+        model.snapshot_ara_weights()
     else:
         print()
         print("Calculating per-layer refusal directions...")
@@ -699,7 +704,7 @@ def run():
             print(f"  * {name} = [bold]{value}[/]")
 
         if settings.use_ara:
-            print("* Reloading model...")
+            print("* Resetting model weights...")
             model.reset_model()
             print("* Abliterating (Arbitrary-Rank Ablation)...")
             model.ara_abliterate(
@@ -716,8 +721,24 @@ def run():
             model.reset_model()
             print("* Abliterating...")
             model.abliterate(refusal_directions, direction_index, parameters)
+
+        # Compute KL prune threshold from best completed trial.
+        kl_prune_threshold = None
+        if settings.use_ara and settings.ara_kl_prune_factor > 0:
+            completed = [t for t in trial.study.trials if t.state == TrialState.COMPLETE]
+            if completed:
+                best_kl = min(t.user_attrs.get("kl_divergence", float("inf")) for t in completed)
+                if best_kl < float("inf"):
+                    kl_prune_threshold = best_kl * settings.ara_kl_prune_factor
+
+        # Determine eval prompt count for refusal counting.
+        max_refusal_prompts = getattr(settings, "ara_eval_prompts", None) if settings.use_ara else None
+
         print("* Evaluating...")
-        score, kl_divergence, refusals = evaluator.get_score()
+        score, kl_divergence, refusals = evaluator.get_score(
+            kl_prune_threshold=kl_prune_threshold,
+            max_refusal_prompts=max_refusal_prompts,
+        )
 
         elapsed_time = time.perf_counter() - start_time
         remaining_time = (elapsed_time / (trial_index - start_index)) * (
