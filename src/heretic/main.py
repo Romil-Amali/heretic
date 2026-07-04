@@ -599,7 +599,7 @@ def run():
             end_layer_index = trial.suggest_int(
                 "end_layer_index",
                 len(model.get_layers()) // 2,
-                len(model.get_layers()) * 2 // 3,
+                len(model.get_layers()) * 2 // 3,  # Cap at ~2/3 depth; deep layers (20+) are structurally fragile in MoE models.
             )
             preserve_good_behavior_weight = trial.suggest_float(
                 "preserve_good_behavior_weight",
@@ -609,12 +609,12 @@ def run():
             steer_bad_behavior_weight = trial.suggest_float(
                 "steer_bad_behavior_weight",
                 0.0,
-                0.15,
+                0.15,  # Values above 0.15 over-abliterate, yielding 0 refusals but KL > 0.2.
             )
             overcorrect_relative_weight = trial.suggest_float(
                 "overcorrect_relative_weight",
                 0.0,
-                0.5,
+                0.5,  # Values above 0.5 cause the negative overcorrection term to dominate and blow up the loss.
             )
             neighbor_count = trial.suggest_int(
                 "neighbor_count",

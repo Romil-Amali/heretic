@@ -765,8 +765,8 @@ class Model:
                             # away from the original residuals, which results
                             # in stronger steering that can overcome more complex
                             # refusal mechanisms.
-                            # Clamped to prevent the negative term from
-                            # dominating and driving loss to negative infinity.
+                            # Clamped so the negative term never exceeds the positive
+                            # pull-toward-good term, preventing unbounded loss divergence.
                             + parameters.overcorrect_relative_weight
                             * torch.clamp(
                                 -mean_distances_to_knn(
@@ -778,7 +778,7 @@ class Model:
                                     new_bad_output,
                                     good_output,
                                     parameters.neighbor_count,
-                                ).mean(),
+                                ).mean().detach(),
                             )
                         )
 
