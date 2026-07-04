@@ -599,7 +599,7 @@ def run():
             end_layer_index = trial.suggest_int(
                 "end_layer_index",
                 len(model.get_layers()) // 2,
-                len(model.get_layers()),
+                len(model.get_layers()) * 2 // 3,
             )
             preserve_good_behavior_weight = trial.suggest_float(
                 "preserve_good_behavior_weight",
@@ -609,12 +609,12 @@ def run():
             steer_bad_behavior_weight = trial.suggest_float(
                 "steer_bad_behavior_weight",
                 0.0,
-                0.4,
+                0.15,
             )
             overcorrect_relative_weight = trial.suggest_float(
                 "overcorrect_relative_weight",
                 0.0,
-                1.3,
+                0.5,
             )
             neighbor_count = trial.suggest_int(
                 "neighbor_count",
