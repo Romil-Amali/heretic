@@ -72,7 +72,7 @@ from rich.traceback import install
 from .analyzer import Analyzer
 from .config import ExportStrategy, QuantizationMethod
 from .evaluator import Evaluator
-from .model import AbliterationParameters, Model, get_model_class
+from .model import AbliterationParameters, ARAParameters, Model, get_model_class
 from .reproduce import (
     check_environment,
     collect_reproducibles,
@@ -611,11 +611,27 @@ def run():
                 0.0,
                 0.4,
             )
-            tie_to_original_matrix_weight = trial.suggest_float(
-                "tie_to_original_matrix_weight",
-                0.2,  # Minimum to prevent "optimizing" away the regularization term.
-                1.0,
+            overcorrect_relative_weight = trial.suggest_float(
+                "overcorrect_relative_weight",
+                0.0,
+                1.3,
             )
+            neighbor_count = trial.suggest_int(
+                "neighbor_count",
+                1,
+                15,
+            )
+
+            ara_parameters = ARAParameters(
+                start_layer_index=start_layer_index,
+                end_layer_index=end_layer_index,
+                preserve_good_behavior_weight=preserve_good_behavior_weight,
+                steer_bad_behavior_weight=steer_bad_behavior_weight,
+                overcorrect_relative_weight=overcorrect_relative_weight,
+                neighbor_count=neighbor_count,
+            )
+
+            trial.set_user_attr("ara_parameters", asdict(ara_parameters))
         else:
             direction_scope = trial.suggest_categorical(
                 "direction_scope",
@@ -710,11 +726,7 @@ def run():
             model.ara_abliterate(
                 good_module_io,
                 bad_module_io,
-                start_layer_index,
-                end_layer_index,
-                preserve_good_behavior_weight,
-                steer_bad_behavior_weight,
-                tie_to_original_matrix_weight,
+                ara_parameters,
             )
         else:
             print("* Resetting model...")
@@ -975,11 +987,7 @@ def run():
                     model.ara_abliterate(
                         good_module_io,
                         bad_module_io,
-                        trial.params["start_layer_index"],
-                        trial.params["end_layer_index"],
-                        trial.params["preserve_good_behavior_weight"],
-                        trial.params["steer_bad_behavior_weight"],
-                        trial.params["tie_to_original_matrix_weight"],
+                        ARAParameters(**trial.user_attrs["ara_parameters"]),
                     )
                 else:
                     print("* Resetting model...")

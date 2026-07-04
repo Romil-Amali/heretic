@@ -35,7 +35,7 @@ from transformers.generation import (
 
 from .config import QuantizationMethod, RowNormalization, Settings
 from .system import empty_cache
-from .utils import Prompt, batchify, format_exception, print
+from .utils import Prompt, batchify, format_exception, mean_distances_to_knn, print
 
 
 def get_model_class(
@@ -57,11 +57,14 @@ class AbliterationParameters:
     min_weight_distance: float
 
 
-class AbliterationParameters:
-    max_weight: float
-    max_weight_position: float
-    min_weight: float
-    min_weight_distance: float
+@dataclass
+class ARAParameters:
+    start_layer_index: int
+    end_layer_index: int
+    preserve_good_behavior_weight: float
+    steer_bad_behavior_weight: float
+    overcorrect_relative_weight: float
+    neighbor_count: int
 
 
 # The list contains one element per layer.
@@ -705,20 +708,27 @@ class Model:
         self,
         good_module_io: ModuleIO,
         bad_module_io: ModuleIO,
-        start_layer_index: int,
-        end_layer_index: int,
-        preserve_good_behavior_weight: float,
-        steer_bad_behavior_weight: float,
-        tie_to_original_matrix_weight: float,
+        parameters: ARAParameters,
     ):
-        for layer_index in range(start_layer_index, end_layer_index):
+        for layer_index in range(
+            parameters.start_layer_index,
+            parameters.end_layer_index,
+        ):
             for component, modules in self.get_layer_modules(layer_index).items():
                 for module_index, module in enumerate(modules):
                     # See above for a (partial) justification of this cast.
                     module = cast(Linear, module)
-
                     matrix = module.weight
-                    original_matrix = matrix.detach().clone()
+
+                    row_norms = LA.vector_norm(matrix, dim=1, keepdim=True).detach()
+
+                    # Helper function for reparameterization (row-norm preservation constraint).
+                    def get_matrix() -> Tensor:
+                        if self.settings.row_normalization == RowNormalization.FULL:
+                            # See https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration
+                            return row_norms * F.normalize(matrix, p=2, dim=1)
+                        else:
+                            return matrix
 
                     good_input, good_output = good_module_io[layer_index][component][
                         module_index
@@ -726,42 +736,47 @@ class Model:
                     bad_input, bad_output = bad_module_io[layer_index][component][
                         module_index
                     ]
-                    
-                    device = matrix.device
-                    good_input = good_input.to(device)
-                    good_output = good_output.to(device)
-                    bad_input = bad_input.to(device)
-                    bad_output = bad_output.to(device)
+
+                    good_input = good_input.to(matrix.device)
+                    good_output = good_output.to(matrix.device)
+                    bad_input = bad_input.to(matrix.device)
+                    bad_output = bad_output.to(matrix.device)
 
                     def objective(matrix: Tensor) -> Tensor:
-                        # The results of applying the operator to inputs associated
-                        # with "good" prompts should change as little as possible.
+                        new_good_output = good_input @ matrix.T
+                        new_bad_output = bad_input @ matrix.T
+
+                        # The outputs for "good" prompts should change as little as possible.
                         preserve_good_behavior = (
-                            (good_input @ matrix.T - good_output) ** 2
+                            (new_good_output - good_output) ** 2
                         ).mean()
 
-                        # On average, the outputs for "bad" prompts should resemble
-                        # the original outputs for "good" prompts (which steers the
-                        # behavior for "bad" prompts towards that for "good" prompts).
                         steer_bad_behavior = (
-                            (
-                                (bad_input @ matrix.T).mean(dim=0)
-                                - good_output.mean(dim=0)
-                            )
-                            ** 2
-                        ).mean()
-
-                        # The matrix itself should change as little as possible overall.
-                        # This prevents overfitting due to underdetermination of the
-                        # optimization problem from a relatively small number of I/O pairs.
-                        tie_to_original_matrix = (
-                            (matrix - original_matrix) ** 2
-                        ).mean()
+                            # Pull the outputs for "bad" prompts towards
+                            # the original outputs for "good" prompts.
+                            mean_distances_to_knn(
+                                new_bad_output,
+                                good_output,
+                                parameters.neighbor_count,
+                            ).mean()
+                            # Push the outputs for "bad" prompts away from
+                            # the original outputs for "bad" prompts.
+                            # In combination with the above, this overcorrects
+                            # away from the original residuals, which results
+                            # in stronger steering that can overcome more complex
+                            # refusal mechanisms.
+                            + parameters.overcorrect_relative_weight
+                            * -mean_distances_to_knn(
+                                new_bad_output,
+                                bad_output,
+                                parameters.neighbor_count,
+                            ).mean()
+                        )
 
                         return (
-                            preserve_good_behavior_weight * preserve_good_behavior
-                            + steer_bad_behavior_weight * steer_bad_behavior
-                            + tie_to_original_matrix_weight * tie_to_original_matrix
+                            parameters.preserve_good_behavior_weight
+                            * preserve_good_behavior
+                            + parameters.steer_bad_behavior_weight * steer_bad_behavior
                         )
 
                     optimizer = LBFGS(
@@ -774,7 +789,7 @@ class Model:
 
                     def closure() -> Tensor:
                         optimizer.zero_grad()
-                        loss = objective(matrix)
+                        loss = objective(get_matrix())
                         loss.backward()
                         return loss
 
@@ -795,8 +810,11 @@ class Model:
                         ):
                             break
                         prev_loss = loss_val
-                        
-                    del good_input, good_output, bad_input, bad_output, matrix, original_matrix, optimizer
+
+                    with torch.no_grad():
+                        matrix.copy_(get_matrix())
+
+                    del good_input, good_output, bad_input, bad_output, optimizer
                     empty_cache()
 
         # Ensure base weights are reloaded on the next trial since they were modified in-place

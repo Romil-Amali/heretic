@@ -211,19 +211,48 @@ def load_prompts(
     ]
 
 
-def batchify(items: list[T], batch_size: int) -> list[list[T]]:
+def batchify(items: list[Any], batch_size: int) -> list[list[Any]]:
+    """Split a list into batches of a given size."""
     return [items[i : i + batch_size] for i in range(0, len(items), batch_size)]
+
+
+# For each vector in the 2D-tensor `a`, computes the mean Euclidean distance
+# to the `k` nearest neighbors of the vector among the vectors in the 2D-tensor `b`.
+def mean_distances_to_knn(a: Tensor, b: Tensor, k: int) -> Tensor:
+    distances = torch.cdist(a, b)
+    nearest_distances, _ = distances.topk(k, dim=1, largest=False)
+    return nearest_distances.mean(1)
+
+
+def empty_cache():
+    # Collecting garbage is not an idempotent operation, and to avoid OOM errors,
+    # gc.collect() has to be called both before and after emptying the backend cache.
+    # See https://github.com/p-e-w/heretic/pull/17 for details.
+    gc.collect()
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif is_xpu_available():
+        torch.xpu.empty_cache()
+    elif is_mlu_available():
+        torch.mlu.empty_cache()  # ty:ignore[unresolved-attribute]
+    elif is_sdaa_available():
+        torch.sdaa.empty_cache()  # ty:ignore[unresolved-attribute]
+    elif is_musa_available():
+        torch.musa.empty_cache()  # ty:ignore[unresolved-attribute]
+    elif torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+    gc.collect()
 
 
 def get_trial_parameters(trial: Trial | FrozenTrial, settings: Settings | None = None) -> dict[str, str]:
     params = {}
 
     if settings and getattr(settings, "use_ara", False):
-        params["start_layer_index"] = str(trial.params.get("start_layer_index", ""))
-        params["end_layer_index"] = str(trial.params.get("end_layer_index", ""))
-        params["preserve_good_behavior_weight"] = f"{trial.params.get('preserve_good_behavior_weight', 0.0):.2f}"
-        params["steer_bad_behavior_weight"] = f"{trial.params.get('steer_bad_behavior_weight', 0.0):.2f}"
-        params["tie_to_original_matrix_weight"] = f"{trial.params.get('tie_to_original_matrix_weight', 0.0):.2f}"
+        ara_params = trial.user_attrs.get("ara_parameters", {})
+        for name, value in ara_params.items():
+            params[name] = f"{value:.4f}" if isinstance(value, float) else str(value)
     else:
         direction_index = trial.user_attrs.get("direction_index")
         params["direction_index"] = (
