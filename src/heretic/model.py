@@ -63,19 +63,22 @@ class ARAParameters:
     end_layer_index: int
     preserve_good_behavior_weight: float
     steer_bad_behavior_weight: float
-    steer_core_weight: float
-    steer_late_weight: float
     overcorrect_relative_weight: float
     neighbor_count: int
+    steer_core_weight: float | None = None
+    steer_late_weight: float | None = None
 
     def get_steer_weight(self, layer_index: int) -> float:
         """Return the per-layer-group steering weight.
 
         Splits the active layer range into thirds:
         - Early (first third):  steer_bad_behavior_weight
-        - Core  (middle third): steer_core_weight
-        - Late  (final third):  steer_late_weight
+        - Core  (middle third): steer_core_weight (falls back to steer_bad_behavior_weight)
+        - Late  (final third):  steer_late_weight  (falls back to steer_bad_behavior_weight)
         """
+        core = self.steer_core_weight if self.steer_core_weight is not None else self.steer_bad_behavior_weight
+        late = self.steer_late_weight if self.steer_late_weight is not None else self.steer_bad_behavior_weight
+
         layer_range = self.end_layer_index - self.start_layer_index
         third = max(layer_range // 3, 1)
         core_start = self.start_layer_index + third
@@ -84,9 +87,9 @@ class ARAParameters:
         if layer_index < core_start:
             return self.steer_bad_behavior_weight
         elif layer_index < late_start:
-            return self.steer_core_weight
+            return core
         else:
-            return self.steer_late_weight
+            return late
 
 
 

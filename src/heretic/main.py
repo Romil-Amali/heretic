@@ -593,42 +593,42 @@ def run():
         if settings.use_ara:
             start_layer_index = trial.suggest_int(
                 "start_layer_index",
-                5,
-                9,
+                0,
+                len(model.get_layers()) // 3,
             )
             end_layer_index = trial.suggest_int(
                 "end_layer_index",
-                17,
-                20,
+                len(model.get_layers()) // 2,
+                len(model.get_layers()) * 2 // 3,
             )
             preserve_good_behavior_weight = trial.suggest_float(
                 "preserve_good_behavior_weight",
-                0.6,
-                0.95,
+                0.0,
+                1.0,
             )
             steer_bad_behavior_weight = trial.suggest_float(
                 "steer_bad_behavior_weight",
-                0.005,
-                0.03,
+                0.0,
+                0.15,
             )
             steer_core_weight = trial.suggest_float(
                 "steer_core_weight",
-                0.02,
-                0.08,
+                0.0,
+                0.15,
             )
             steer_late_weight = trial.suggest_float(
                 "steer_late_weight",
-                0.005,
-                0.04,
+                0.0,
+                0.15,
             )
             overcorrect_relative_weight = trial.suggest_float(
                 "overcorrect_relative_weight",
-                0.03,
-                0.15,
+                0.0,
+                0.5,
             )
             neighbor_count = trial.suggest_int(
                 "neighbor_count",
-                2,
+                1,
                 15,
             )
 

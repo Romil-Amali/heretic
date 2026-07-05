@@ -191,7 +191,7 @@ class Settings(BaseSettings):
     )
 
     use_two_stage: bool = Field(
-        default=True,
+        default=False,
         description=(
             "Run ARA in two passes: a lightweight scout pass to identify the layers most "
             "sensitive to abliteration (the refusal circuit), then a targeted strike pass "
