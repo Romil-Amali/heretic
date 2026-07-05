@@ -63,8 +63,31 @@ class ARAParameters:
     end_layer_index: int
     preserve_good_behavior_weight: float
     steer_bad_behavior_weight: float
+    steer_core_weight: float
+    steer_late_weight: float
     overcorrect_relative_weight: float
     neighbor_count: int
+
+    def get_steer_weight(self, layer_index: int) -> float:
+        """Return the per-layer-group steering weight.
+
+        Splits the active layer range into thirds:
+        - Early (first third):  steer_bad_behavior_weight
+        - Core  (middle third): steer_core_weight
+        - Late  (final third):  steer_late_weight
+        """
+        layer_range = self.end_layer_index - self.start_layer_index
+        third = max(layer_range // 3, 1)
+        core_start = self.start_layer_index + third
+        late_start = self.end_layer_index - third
+
+        if layer_index < core_start:
+            return self.steer_bad_behavior_weight
+        elif layer_index < late_start:
+            return self.steer_core_weight
+        else:
+            return self.steer_late_weight
+
 
 
 # The list contains one element per layer.
@@ -709,11 +732,14 @@ class Model:
         good_module_io: ModuleIO,
         bad_module_io: ModuleIO,
         parameters: ARAParameters,
+        target_layers: set[int] | None = None,
     ):
         for layer_index in range(
             parameters.start_layer_index,
             parameters.end_layer_index,
         ):
+            if target_layers is not None and layer_index not in target_layers:
+                continue
             for component, modules in self.get_layer_modules(layer_index).items():
                 for module_index, module in enumerate(modules):
                     # See above for a (partial) justification of this cast.
@@ -782,10 +808,13 @@ class Model:
                             )
                         )
 
+                        # Per-layer adaptive steering weight
+                        layer_steer_weight = parameters.get_steer_weight(layer_index)
+
                         return (
                             parameters.preserve_good_behavior_weight
                             * preserve_good_behavior
-                            + parameters.steer_bad_behavior_weight * steer_bad_behavior
+                            + layer_steer_weight * steer_bad_behavior
                         )
 
                     optimizer = LBFGS(
@@ -828,6 +857,116 @@ class Model:
 
         # Ensure base weights are reloaded on the next trial since they were modified in-place
         self.needs_reload = True
+
+    def scout_abliterate(
+        self,
+        good_module_io: ModuleIO,
+        bad_module_io: ModuleIO,
+        parameters: ARAParameters,
+        scout_steer: float = 0.005,
+        top_n: int = 5,
+    ) -> set[int]:
+        """Run a lightweight scout pass to identify the layers carrying the refusal circuit.
+
+        Each layer is probed with minimal steering (scout_steer) and a single L-BFGS step.
+        The layers with the largest loss reduction are the ones most sensitive to abliteration.
+        Returns the set of top_n layer indices for the strike pass.
+        All weight modifications are reverted — the scout pass is non-destructive.
+        """
+        sensitivities: dict[int, float] = {}
+
+        for layer_index in range(
+            parameters.start_layer_index,
+            parameters.end_layer_index,
+        ):
+            layer_loss_sum = 0.0
+            module_count = 0
+
+            for component, modules in self.get_layer_modules(layer_index).items():
+                for module_index, module in enumerate(modules):
+                    module = cast(Linear, module)
+                    matrix = module.weight
+
+                    # Snapshot original weights for restoration
+                    original_data = matrix.data.clone()
+
+                    row_norms = LA.vector_norm(matrix, dim=1, keepdim=True).detach()
+
+                    def get_matrix() -> Tensor:
+                        if self.settings.row_normalization == RowNormalization.FULL:
+                            return row_norms * F.normalize(matrix, p=2, dim=1)
+                        else:
+                            return matrix
+
+                    good_input, good_output = good_module_io[layer_index][component][
+                        module_index
+                    ]
+                    bad_input, bad_output = bad_module_io[layer_index][component][
+                        module_index
+                    ]
+
+                    good_input = good_input.to(matrix.device)
+                    good_output = good_output.to(matrix.device)
+                    bad_input = bad_input.to(matrix.device)
+                    bad_output = bad_output.to(matrix.device)
+
+                    def scout_objective(mat: Tensor) -> Tensor:
+                        new_good_output = good_input @ mat.T
+                        new_bad_output = bad_input @ mat.T
+
+                        preserve_good_behavior = (
+                            (new_good_output - good_output) ** 2
+                        ).mean()
+
+                        steer_bad_behavior = mean_distances_to_knn(
+                            new_bad_output,
+                            good_output,
+                            parameters.neighbor_count,
+                        ).mean()
+
+                        return (
+                            parameters.preserve_good_behavior_weight
+                            * preserve_good_behavior
+                            + scout_steer * steer_bad_behavior
+                        )
+
+                    # Measure initial loss
+                    with torch.no_grad():
+                        initial_loss = scout_objective(get_matrix()).item()
+
+                    # Run a single L-BFGS step
+                    optimizer = LBFGS(
+                        [matrix],
+                        lr=1.0,
+                        max_iter=20,
+                        history_size=10,
+                        line_search_fn="strong_wolfe",
+                    )
+
+                    def closure() -> Tensor:
+                        optimizer.zero_grad()
+                        loss = scout_objective(get_matrix())
+                        loss.backward()
+                        return loss
+
+                    optimized_loss = optimizer.step(closure).item()
+                    loss_reduction = initial_loss - optimized_loss
+
+                    layer_loss_sum += loss_reduction
+                    module_count += 1
+
+                    # Restore original weights — scout pass is non-destructive
+                    with torch.no_grad():
+                        matrix.data.copy_(original_data)
+
+                    del good_input, good_output, bad_input, bad_output, optimizer, original_data
+                    empty_cache()
+
+            sensitivities[layer_index] = layer_loss_sum / max(module_count, 1)
+
+        # Select top_n layers by loss sensitivity
+        top_layers = sorted(sensitivities, key=sensitivities.get, reverse=True)[:top_n]
+        return set(top_layers)
 
     def generate(
         self,

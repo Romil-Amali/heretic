@@ -593,32 +593,42 @@ def run():
         if settings.use_ara:
             start_layer_index = trial.suggest_int(
                 "start_layer_index",
-                0,
-                len(model.get_layers()) // 3,
+                5,
+                9,
             )
             end_layer_index = trial.suggest_int(
                 "end_layer_index",
-                len(model.get_layers()) // 2,
-                len(model.get_layers()) * 2 // 3,  # Cap at ~2/3 depth; deep layers (20+) are structurally fragile in MoE models.
+                17,
+                20,
             )
             preserve_good_behavior_weight = trial.suggest_float(
                 "preserve_good_behavior_weight",
-                0.0,
-                1.0,
+                0.6,
+                0.95,
             )
             steer_bad_behavior_weight = trial.suggest_float(
                 "steer_bad_behavior_weight",
-                0.0,
-                0.15,  # Values above 0.15 over-abliterate, yielding 0 refusals but KL > 0.2.
+                0.005,
+                0.03,
+            )
+            steer_core_weight = trial.suggest_float(
+                "steer_core_weight",
+                0.02,
+                0.08,
+            )
+            steer_late_weight = trial.suggest_float(
+                "steer_late_weight",
+                0.005,
+                0.04,
             )
             overcorrect_relative_weight = trial.suggest_float(
                 "overcorrect_relative_weight",
-                0.0,
-                0.5,  # Values above 0.5 cause the negative overcorrection term to dominate and blow up the loss.
+                0.03,
+                0.15,
             )
             neighbor_count = trial.suggest_int(
                 "neighbor_count",
-                1,
+                2,
                 15,
             )
 
@@ -627,6 +637,8 @@ def run():
                 end_layer_index=end_layer_index,
                 preserve_good_behavior_weight=preserve_good_behavior_weight,
                 steer_bad_behavior_weight=steer_bad_behavior_weight,
+                steer_core_weight=steer_core_weight,
+                steer_late_weight=steer_late_weight,
                 overcorrect_relative_weight=overcorrect_relative_weight,
                 neighbor_count=neighbor_count,
             )
@@ -722,11 +734,28 @@ def run():
         if settings.use_ara:
             print("* Resetting model weights...")
             model.reset_model()
+
+            # Two-stage abliteration: scout pass identifies the refusal circuit,
+            # strike pass targets only the most sensitive layers.
+            target_layers = None
+            if settings.use_two_stage:
+                print("* Scout pass (identifying refusal circuit)...")
+                target_layers = model.scout_abliterate(
+                    good_module_io,
+                    bad_module_io,
+                    ara_parameters,
+                )
+                print(f"  * Target layers: {sorted(target_layers)}")
+                # Reset weights again after scout pass (scout restores per-module,
+                # but a full reset ensures clean state for the strike pass)
+                model.reset_model()
+
             print("* Abliterating (Arbitrary-Rank Ablation)...")
             model.ara_abliterate(
                 good_module_io,
                 bad_module_io,
                 ara_parameters,
+                target_layers=target_layers,
             )
         else:
             print("* Resetting model...")
@@ -981,13 +1010,27 @@ def run():
             # to restore the previous LoRA-ified state.
             def reset_trial_model():
                 if settings.use_ara:
+                    restore_ara_params = ARAParameters(**trial.user_attrs["ara_parameters"])
                     print("* Reloading model...")
                     model.reset_model()
+
+                    target_layers = None
+                    if settings.use_two_stage:
+                        print("* Scout pass (identifying refusal circuit)...")
+                        target_layers = model.scout_abliterate(
+                            good_module_io,
+                            bad_module_io,
+                            restore_ara_params,
+                        )
+                        print(f"  * Target layers: {sorted(target_layers)}")
+                        model.reset_model()
+
                     print("* Abliterating (Arbitrary-Rank Ablation)...")
                     model.ara_abliterate(
                         good_module_io,
                         bad_module_io,
-                        ARAParameters(**trial.user_attrs["ara_parameters"]),
+                        restore_ara_params,
+                        target_layers=target_layers,
                     )
                 else:
                     print("* Resetting model...")
