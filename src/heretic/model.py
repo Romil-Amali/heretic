@@ -495,6 +495,9 @@ class Model:
         modules = {}
 
         def try_add(component: str, module: Any):
+            if hasattr(self.settings, "target_components") and self.settings.target_components:
+                if component not in self.settings.target_components:
+                    return
             # Only add if it's a proper nn.Module (PEFT can wrap these with LoRA)
             if isinstance(module, Module):
                 if component not in modules:
@@ -759,6 +762,9 @@ class Model:
                         else:
                             return matrix
 
+                    if module_index not in good_module_io[layer_index][component] or module_index not in bad_module_io[layer_index][component]:
+                        continue
+
                     good_input, good_output = good_module_io[layer_index][component][
                         module_index
                     ]
@@ -900,6 +906,9 @@ class Model:
                             return row_norms * F.normalize(matrix, p=2, dim=1)
                         else:
                             return matrix
+
+                    if module_index not in good_module_io[layer_index][component] or module_index not in bad_module_io[layer_index][component]:
+                        continue
 
                     good_input, good_output = good_module_io[layer_index][component][
                         module_index
@@ -1125,7 +1134,7 @@ class Model:
         prompts: list[Prompt],
     ) -> ModuleIO:
         module_io: ModuleIO = []
-        temporal_io: list[dict[str, dict[int, dict[str, list[Tensor]]]]] = []
+        temporal_io: dict[int, dict[str, dict[int, dict[str, list[Tensor]]]]] = {}
 
         def get_hook(
             layer_index: int,
@@ -1137,10 +1146,8 @@ class Model:
                 inputs: tuple[Tensor, ...],
                 outputs: Tensor,
             ) -> None:
-                if len(temporal_io) == layer_index:
-                    temporal_io.append({})
-
-                assert len(temporal_io) == layer_index + 1
+                if layer_index not in temporal_io:
+                    temporal_io[layer_index] = {}
 
                 if component not in temporal_io[layer_index]:
                     temporal_io[layer_index][component] = {}
@@ -1148,18 +1155,18 @@ class Model:
                 if module_index not in temporal_io[layer_index][component]:
                     temporal_io[layer_index][component][module_index] = {"inputs": [], "outputs": []}
 
-                inp = inputs[0]
-                out = outputs
+                input_tensor = inputs[0]
+                output_tensor = outputs
 
-                # Dimensional safety for standard dense (3D) vs flattened MoE tensors (2D)
-                if inp.dim() == 3:
-                    inp = inp[:, -1, :]
+                # Dimensional safety for standard dense (3D) vs flattened MoE tensors (2D).
+                if input_tensor.dim() == 3:
+                    input_tensor = input_tensor[:, -1, :]
                 
-                if out.dim() == 3:
-                    out = out[:, -1, :]
+                if output_tensor.dim() == 3:
+                    output_tensor = output_tensor[:, -1, :]
 
-                temporal_io[layer_index][component][module_index]["inputs"].append(inp.detach().cpu())
-                temporal_io[layer_index][component][module_index]["outputs"].append(out.detach().cpu())
+                temporal_io[layer_index][component][module_index]["inputs"].append(input_tensor.detach().cpu())
+                temporal_io[layer_index][component][module_index]["outputs"].append(output_tensor.detach().cpu())
 
             return hook
 

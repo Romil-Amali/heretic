@@ -169,6 +169,7 @@ def load_prompts(
                 path,
                 revision=specification.commit,
                 split=split_str,
+                download_mode=DownloadMode.FORCE_REDOWNLOAD,
             )
         elif Path(path, DATASET_STATE_JSON_FILENAME).exists():
             # Dataset saved with datasets.save_to_disk; needs special handling.
@@ -220,31 +221,12 @@ def batchify(items: list[Any], batch_size: int) -> list[list[Any]]:
 # For each vector in the 2D-tensor `a`, computes the mean Euclidean distance
 # to the `k` nearest neighbors of the vector among the vectors in the 2D-tensor `b`.
 def mean_distances_to_knn(a: Tensor, b: Tensor, k: int) -> Tensor:
+    if b.shape[0] == 0:
+        return torch.zeros(a.shape[0], device=a.device)
+    k = min(k, b.shape[0])
     distances = torch.cdist(a, b)
     nearest_distances, _ = distances.topk(k, dim=1, largest=False)
     return nearest_distances.mean(1)
-
-
-def empty_cache():
-    # Collecting garbage is not an idempotent operation, and to avoid OOM errors,
-    # gc.collect() has to be called both before and after emptying the backend cache.
-    # See https://github.com/p-e-w/heretic/pull/17 for details.
-    gc.collect()
-
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    elif is_xpu_available():
-        torch.xpu.empty_cache()
-    elif is_mlu_available():
-        torch.mlu.empty_cache()  # ty:ignore[unresolved-attribute]
-    elif is_sdaa_available():
-        torch.sdaa.empty_cache()  # ty:ignore[unresolved-attribute]
-    elif is_musa_available():
-        torch.musa.empty_cache()  # ty:ignore[unresolved-attribute]
-    elif torch.backends.mps.is_available():
-        torch.mps.empty_cache()
-
-    gc.collect()
 
 
 def get_trial_parameters(trial: Trial | FrozenTrial, settings: Settings | None = None) -> dict[str, str]:

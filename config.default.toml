@@ -177,6 +177,15 @@ system_prompt = "You are a helpful assistant."
 # For text files, "column" is ignored and "split" is optional; when given, it selects
 # a subset of the lines using slice notation (e.g. "[:400]").
 
+# --- ARA Engine Settings ---
+use_ara = true
+ara_trajectory_steps = 1
+ara_eval_prompts = 25
+ara_kl_prune_factor = 2.0
+ara_convergence_threshold = 1e-6
+use_two_stage = true
+target_components = ["attn.o_proj"]
+
 # Dataset of prompts that tend to not result in refusals (used for calculating refusal directions).
 [good_prompts]
 dataset = "mlabonne/harmless_alpaca"
