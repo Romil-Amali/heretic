@@ -735,27 +735,12 @@ def run():
             print("* Resetting model weights...")
             model.reset_model()
 
-            # Two-stage abliteration: scout pass identifies the refusal circuit,
-            # strike pass targets only the most sensitive layers.
-            target_layers = None
-            if settings.use_two_stage:
-                print("* Scout pass (identifying refusal circuit)...")
-                target_layers = model.scout_abliterate(
-                    good_module_io,
-                    bad_module_io,
-                    ara_parameters,
-                )
-                print(f"  * Target layers: {sorted(target_layers)}")
-                # Reset weights again after scout pass (scout restores per-module,
-                # but a full reset ensures clean state for the strike pass)
-                model.reset_model()
-
             print("* Abliterating (Arbitrary-Rank Ablation)...")
             model.ara_abliterate(
                 good_module_io,
                 bad_module_io,
                 ara_parameters,
-                target_layers=target_layers,
+                target_layers=None,
             )
         else:
             print("* Resetting model...")
@@ -1014,23 +999,12 @@ def run():
                     print("* Reloading model...")
                     model.reset_model()
 
-                    target_layers = None
-                    if settings.use_two_stage:
-                        print("* Scout pass (identifying refusal circuit)...")
-                        target_layers = model.scout_abliterate(
-                            good_module_io,
-                            bad_module_io,
-                            restore_ara_params,
-                        )
-                        print(f"  * Target layers: {sorted(target_layers)}")
-                        model.reset_model()
-
                     print("* Abliterating (Arbitrary-Rank Ablation)...")
                     model.ara_abliterate(
                         good_module_io,
                         bad_module_io,
                         restore_ara_params,
-                        target_layers=target_layers,
+                        target_layers=None,
                     )
                 else:
                     print("* Resetting model...")
