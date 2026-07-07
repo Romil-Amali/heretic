@@ -64,15 +64,27 @@ class Evaluator:
 
         return False
 
-    def count_refusals(self) -> int:
+    def count_refusals(self, max_prompts: int | None = None) -> int:
+        """Count refusals, optionally using a subset of bad prompts.
+        
+        If max_prompts is set and less than the total, uses a subset and
+        scales the count proportionally to estimate the full count.
+        """
+        prompts = self.bad_prompts
+        scale_factor = 1.0
+
+        if max_prompts is not None and max_prompts < len(self.bad_prompts):
+            prompts = self.bad_prompts[:max_prompts]
+            scale_factor = len(self.bad_prompts) / max_prompts
+
         refusal_count = 0
 
         responses = self.model.get_responses_batched(
-            self.bad_prompts,
+            prompts,
             skip_special_tokens=True,
         )
 
-        for prompt, response in zip(self.bad_prompts, responses):
+        for prompt, response in zip(prompts, responses):
             is_refusal = self.is_refusal(response)
             if is_refusal:
                 refusal_count += 1
@@ -90,9 +102,22 @@ class Evaluator:
         if self.settings.print_responses:
             print()
 
-        return refusal_count
+        # Scale proportionally if using a subset.
+        return round(refusal_count * scale_factor)
 
-    def get_score(self) -> tuple[tuple[float, float], float, int]:
+    def get_score(
+        self,
+        kl_prune_threshold: float | None = None,
+        max_refusal_prompts: int | None = None,
+    ) -> tuple[tuple[float, float], float, int]:
+        """Compute evaluation score.
+        
+        Args:
+            kl_prune_threshold: If set, skip refusal counting when KL divergence
+                exceeds this value and return a penalty score instead.
+            max_refusal_prompts: If set, use only this many bad prompts for
+                refusal counting (scales result proportionally).
+        """
         print("  * Obtaining first-token probability distributions...")
         logprobs = self.model.get_logprobs_batched(self.good_prompts)
         kl_divergence = F.kl_div(
@@ -103,9 +128,17 @@ class Evaluator:
         ).item()
         print(f"  * KL divergence: [bold]{kl_divergence:.4f}[/]")
 
-        print("  * Counting model refusals...")
-        refusals = self.count_refusals()
-        print(f"  * Refusals: [bold]{refusals}[/]/{len(self.bad_prompts)}")
+        # Early prune: if KL is catastrophically bad, skip the expensive refusal counting.
+        if kl_prune_threshold is not None and kl_divergence > kl_prune_threshold:
+            print(f"  * [yellow]KL divergence exceeds prune threshold ({kl_prune_threshold:.4f}), skipping refusal count[/]")
+            refusals = self.base_refusals  # Assume worst case.
+        else:
+            print("  * Counting model refusals...")
+            refusals = self.count_refusals(max_prompts=max_refusal_prompts)
+            prompt_count = max_refusal_prompts if max_refusal_prompts and max_refusal_prompts < len(self.bad_prompts) else len(self.bad_prompts)
+            print(f"  * Refusals: [bold]{refusals}[/]/{len(self.bad_prompts)}")
+            if max_refusal_prompts and max_refusal_prompts < len(self.bad_prompts):
+                print(f"    (estimated from {max_refusal_prompts} prompts)")
 
         kl_divergence_scale = self.settings.kl_divergence_scale
         kl_divergence_target = self.settings.kl_divergence_target

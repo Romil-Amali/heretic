@@ -11,11 +11,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import huggingface_hub
 import tomli_w
 import torch
+from torch import Tensor
 from datasets import DatasetDict, ReadInstruction, load_dataset, load_from_disk
 from datasets.config import DATASET_STATE_JSON_FILENAME
 from datasets.download.download_manager import DownloadMode
@@ -168,6 +169,7 @@ def load_prompts(
                 path,
                 revision=specification.commit,
                 split=split_str,
+                download_mode=DownloadMode.FORCE_REDOWNLOAD,
             )
         elif Path(path, DATASET_STATE_JSON_FILENAME).exists():
             # Dataset saved with datasets.save_to_disk; needs special handling.
@@ -186,8 +188,6 @@ def load_prompts(
                 split=split_str,
                 # Don't require the number of examples (lines) per split to be pre-defined.
                 verification_mode=VerificationMode.NO_CHECKS,
-                # But also don't use cached data, as the dataset may have changed on disk.
-                download_mode=DownloadMode.FORCE_REDOWNLOAD,
             )
 
         prompts = list(dataset[specification.column])
@@ -213,21 +213,38 @@ def load_prompts(
     ]
 
 
-def batchify(items: list[T], batch_size: int) -> list[list[T]]:
+def batchify(items: list[Any], batch_size: int) -> list[list[Any]]:
+    """Split a list into batches of a given size."""
     return [items[i : i + batch_size] for i in range(0, len(items), batch_size)]
 
 
-def get_trial_parameters(trial: Trial | FrozenTrial) -> dict[str, str]:
+# For each vector in the 2D-tensor `a`, computes the mean Euclidean distance
+# to the `k` nearest neighbors of the vector among the vectors in the 2D-tensor `b`.
+def mean_distances_to_knn(a: Tensor, b: Tensor, k: int) -> Tensor:
+    if b.shape[0] == 0:
+        return torch.zeros(a.shape[0], device=a.device)
+    k = min(k, b.shape[0])
+    distances = torch.cdist(a, b)
+    nearest_distances, _ = distances.topk(k, dim=1, largest=False)
+    return nearest_distances.mean(1)
+
+
+def get_trial_parameters(trial: Trial | FrozenTrial, settings: Settings | None = None) -> dict[str, str]:
     params = {}
 
-    direction_index = trial.user_attrs["direction_index"]
-    params["direction_index"] = (
-        "per layer" if (direction_index is None) else f"{direction_index:.2f}"
-    )
+    if settings and getattr(settings, "use_ara", False):
+        ara_params = trial.user_attrs.get("ara_parameters", {})
+        for name, value in ara_params.items():
+            params[name] = f"{value:.4f}" if isinstance(value, float) else str(value)
+    else:
+        direction_index = trial.user_attrs.get("direction_index")
+        params["direction_index"] = (
+            "per layer" if (direction_index is None) else f"{direction_index:.2f}"
+        )
 
-    for component, parameters in trial.user_attrs["parameters"].items():
-        for name, value in parameters.items():
-            params[f"{component}.{name}"] = f"{value:.2f}"
+        for component, parameters in trial.user_attrs.get("parameters", {}).items():
+            for name, value in parameters.items():
+                params[f"{component}.{name}"] = f"{value:.2f}"
 
     return params
 
@@ -265,7 +282,7 @@ def get_readme_intro(
         chr(10).join(
             [
                 f"| **{name}** | {value} |"
-                for name, value in get_trial_parameters(trial).items()
+                for name, value in get_trial_parameters(trial, settings).items()
             ]
         )
     }

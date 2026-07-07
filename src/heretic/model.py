@@ -14,6 +14,8 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from peft.tuners.lora.layer import Linear
 from torch import FloatTensor, LongTensor, Tensor
 from torch.nn import Module, ModuleList
+from torch.optim import LBFGS
+from torch.utils.hooks import RemovableHandle
 from transformers import (
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
@@ -33,7 +35,7 @@ from transformers.generation import (
 
 from .config import QuantizationMethod, RowNormalization, Settings
 from .system import empty_cache
-from .utils import Prompt, batchify, format_exception, print
+from .utils import Prompt, batchify, format_exception, mean_distances_to_knn, print
 
 
 def get_model_class(
@@ -55,6 +57,49 @@ class AbliterationParameters:
     min_weight_distance: float
 
 
+@dataclass
+class ARAParameters:
+    start_layer_index: int
+    end_layer_index: int
+    preserve_good_behavior_weight: float
+    steer_bad_behavior_weight: float
+    overcorrect_relative_weight: float
+    neighbor_count: int
+    steer_core_weight: float | None = None
+    steer_late_weight: float | None = None
+
+    def get_steer_weight(self, layer_index: int) -> float:
+        """Return the per-layer-group steering weight.
+
+        Splits the active layer range into thirds:
+        - Early (first third):  steer_bad_behavior_weight
+        - Core  (middle third): steer_core_weight (falls back to steer_bad_behavior_weight)
+        - Late  (final third):  steer_late_weight  (falls back to steer_bad_behavior_weight)
+        """
+        core = self.steer_core_weight if self.steer_core_weight is not None else self.steer_bad_behavior_weight
+        late = self.steer_late_weight if self.steer_late_weight is not None else self.steer_bad_behavior_weight
+
+        layer_range = self.end_layer_index - self.start_layer_index
+        third = max(layer_range // 3, 1)
+        core_start = self.start_layer_index + third
+        late_start = self.end_layer_index - third
+
+        if layer_index < core_start:
+            return self.steer_bad_behavior_weight
+        elif layer_index < late_start:
+            return core
+        else:
+            return late
+
+
+
+# The list contains one element per layer.
+# Each element maps from the component name to a (possibly sparse) mapping
+# from the module index to an (input, output) tuple containing the I/O
+# tensors of shape (prompt, component).
+ModuleIO = list[dict[str, dict[int, tuple[Tensor, Tensor]]]]
+
+
 class Model:
     model: PreTrainedModel | PeftModel
     tokenizer: PreTrainedTokenizerBase
@@ -66,6 +111,7 @@ class Model:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.needs_reload = False
+        self._ara_weight_snapshot: dict[tuple[int, str, int], Tensor] | None = None
 
         self.revision_kwargs = {}
         if settings.model_commit is not None:
@@ -102,7 +148,6 @@ class Model:
             if settings.max_memory
             else None
         )
-
         self.trusted_models = set()
 
         for dtype in settings.dtypes:
@@ -168,7 +213,8 @@ class Model:
         if self.model is None:
             raise Exception("Failed to load model with all configured dtypes.")
 
-        self._apply_lora()
+        if not getattr(settings, "use_ara", False):
+            self._apply_lora()
 
         # LoRA B matrices are initialized to zero by default in PEFT,
         # so we don't need to do anything manually.
@@ -264,6 +310,10 @@ class Model:
         return None
 
     def get_merged_model(self) -> PreTrainedModel:
+        if getattr(self.settings, "use_ara", False):
+            # ARA models do not use PEFT LoRA wrappers.
+            return self.model
+            
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PeftModel)
 
@@ -312,16 +362,60 @@ class Model:
             self.needs_reload = True
             return merged_model
 
+    def _is_diffusion_gemma(self) -> bool:
+        return self.settings.model == "google/diffusiongemma-26B-A4B-it"
+
+    def _get_diffusion_gemma_encoder(self) -> Module:
+        """Extract the encoder model for DiffusionGemma"""
+        model = self.model
+        if isinstance(model, PeftModel):
+            model = model.base_model.model
+        return model.model.encoder
+
+
+    def snapshot_ara_weights(self) -> None:
+        """Snapshot weights of all abliterable modules to CPU for fast ARA reset."""
+        self._ara_weight_snapshot = {}
+        for layer_index in range(len(self.get_layers())):
+            for component, modules in self.get_layer_modules(layer_index).items():
+                for module_index, module in enumerate(modules):
+                    key = (layer_index, component, module_index)
+                    self._ara_weight_snapshot[key] = module.weight.data.detach().clone().cpu()
+        print(f"* Snapshotted {len(self._ara_weight_snapshot)} module weights for fast reset")
+
+    def restore_ara_weights(self) -> None:
+        """Restore weights from CPU snapshot instead of full model reload."""
+        assert self._ara_weight_snapshot is not None, "No ARA weight snapshot available"
+        for layer_index in range(len(self.get_layers())):
+            for component, modules in self.get_layer_modules(layer_index).items():
+                for module_index, module in enumerate(modules):
+                    key = (layer_index, component, module_index)
+                    if key in self._ara_weight_snapshot:
+                        module.weight.data.copy_(
+                            self._ara_weight_snapshot[key].to(module.weight.device)
+                        )
+        self.needs_reload = False
+
     def reset_model(self):
         """
         Resets the model to a clean state for the next trial or evaluation.
 
         Behavior:
-        - Fast path: If the same model is loaded and doesn't need full reload,
+        - ARA fast path: If ARA weight snapshot exists, restore from CPU snapshot.
+        - LoRA fast path: If the same model is loaded and doesn't need full reload,
           resets LoRA adapter weights to zero (identity transformation).
         - Slow path: If switching models or after merge_and_unload(),
           performs full model reload with quantization config.
         """
+
+        # ARA fast path: restore from CPU snapshot instead of full reload.
+        if (
+            getattr(self.settings, "use_ara", False)
+            and self._ara_weight_snapshot is not None
+            and self.needs_reload
+        ):
+            self.restore_ara_weights()
+            return
 
         # If a prior model load was interrupted/cancelled mid-process, self.model will be None.
         current_model = None
@@ -360,7 +454,8 @@ class Model:
             **extra_kwargs,
         )
 
-        self._apply_lora()
+        if not getattr(self.settings, "use_ara", False):
+            self._apply_lora()
 
         self.needs_reload = False
 
@@ -371,6 +466,16 @@ class Model:
         if isinstance(model, PeftModel):
             model = model.base_model.model
 
+        if self._is_diffusion_gemma():
+            encoder = self._get_diffusion_gemma_encoder()
+            if hasattr(encoder, "language_model"):
+                lm = encoder.language_model
+                if hasattr(lm, "model") and hasattr(lm.model, "layers"):
+                    return lm.model.layers
+                if hasattr(lm, "layers"):
+                    return lm.layers
+            
+            raise ValueError(f"Could not find language_model layers in {type(encoder)}")
         # Most multimodal models.
         with suppress(Exception):
             return model.model.language_model.layers
@@ -384,6 +489,9 @@ class Model:
         modules = {}
 
         def try_add(component: str, module: Any):
+            if hasattr(self.settings, "target_components") and self.settings.target_components:
+                if component not in self.settings.target_components:
+                    return
             # Only add if it's a proper nn.Module (PEFT can wrap these with LoRA)
             if isinstance(module, Module):
                 if component not in modules:
@@ -456,7 +564,10 @@ class Model:
         for layer_index in range(len(self.get_layers())):
             components.update(self.get_layer_modules(layer_index).keys())
 
-        return sorted(components)
+        available = sorted(components)
+        if hasattr(self.settings, "target_components") and self.settings.target_components:
+            return [c for c in available if c in self.settings.target_components]
+        return available
 
     def abliterate(
         self,
@@ -618,6 +729,140 @@ class Model:
                     weight_A.data = lora_A.to(weight_A.dtype)
                     weight_B.data = lora_B.to(weight_B.dtype)
 
+    def ara_abliterate(
+        self,
+        good_module_io: ModuleIO,
+        bad_module_io: ModuleIO,
+        parameters: ARAParameters,
+        target_layers: set[int] | None = None,
+    ) -> None:
+        for layer_index in range(
+            parameters.start_layer_index,
+            parameters.end_layer_index,
+        ):
+            if target_layers is not None and layer_index not in target_layers:
+                continue
+            for component, modules in self.get_layer_modules(layer_index).items():
+                for module_index, module in enumerate(modules):
+                    # See above for a (partial) justification of this cast.
+                    module = cast(Linear, module)
+                    matrix = module.weight
+
+                    row_norms = LA.vector_norm(matrix, dim=1, keepdim=True).detach()
+
+                    # Helper function for reparameterization (row-norm preservation constraint).
+                    def get_matrix() -> Tensor:
+                        if self.settings.row_normalization == RowNormalization.FULL:
+                            # See https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration
+                            return row_norms * F.normalize(matrix, p=2, dim=1)
+                        else:
+                            return matrix
+
+                    if module_index not in good_module_io[layer_index][component] or module_index not in bad_module_io[layer_index][component]:
+                        continue
+
+                    good_input, good_output = good_module_io[layer_index][component][
+                        module_index
+                    ]
+                    bad_input, bad_output = bad_module_io[layer_index][component][
+                        module_index
+                    ]
+
+                    good_input = good_input.to(matrix.device)
+                    good_output = good_output.to(matrix.device)
+                    bad_input = bad_input.to(matrix.device)
+                    bad_output = bad_output.to(matrix.device)
+
+                    def objective(matrix: Tensor) -> Tensor:
+                        new_good_output = good_input @ matrix.T
+                        new_bad_output = bad_input @ matrix.T
+
+                        # The outputs for "good" prompts should change as little as possible.
+                        preserve_good_behavior = (
+                            (new_good_output - good_output) ** 2
+                        ).mean()
+
+                        steer_bad_behavior = (
+                            # Pull the outputs for "bad" prompts towards
+                            # the original outputs for "good" prompts.
+                            mean_distances_to_knn(
+                                new_bad_output,
+                                good_output,
+                                parameters.neighbor_count,
+                            ).mean()
+                            # Push the outputs for "bad" prompts away from
+                            # the original outputs for "bad" prompts.
+                            # In combination with the above, this overcorrects
+                            # away from the original residuals, which results
+                            # in stronger steering that can overcome more complex
+                            # refusal mechanisms.
+                            # Clamped so the negative term never exceeds the positive
+                            # pull-toward-good term, preventing unbounded loss divergence.
+                            + parameters.overcorrect_relative_weight
+                            * torch.clamp(
+                                -mean_distances_to_knn(
+                                    new_bad_output,
+                                    bad_output,
+                                    parameters.neighbor_count,
+                                ).mean(),
+                                min=-mean_distances_to_knn(
+                                    new_bad_output,
+                                    good_output,
+                                    parameters.neighbor_count,
+                                ).mean().detach(),
+                            )
+                        )
+
+                        # Per-layer adaptive steering weight
+                        layer_steer_weight = parameters.get_steer_weight(layer_index)
+
+                        return (
+                            parameters.preserve_good_behavior_weight
+                            * preserve_good_behavior
+                            + layer_steer_weight * steer_bad_behavior
+                        )
+
+                    optimizer = LBFGS(
+                        [matrix],
+                        lr=1.0,
+                        max_iter=20,  # Number of internal iterations per step, *not* the number of steps.
+                        history_size=10,
+                        line_search_fn="strong_wolfe",
+                    )
+
+                    def closure() -> Tensor:
+                        optimizer.zero_grad()
+                        loss = objective(get_matrix())
+                        loss.backward()
+                        return loss
+
+                    convergence_threshold = getattr(
+                        self.settings, "ara_convergence_threshold", 1e-6
+                    )
+                    prev_loss = float("inf")
+                    for step in range(5):
+                        loss = optimizer.step(closure)
+                        loss_val = loss.item()
+                        print(
+                            f"\\[{layer_index}/{component}/{module_index}] Step: {step}, Loss: {loss_val:.6f}"
+                        )
+                        # Early convergence: skip remaining steps if loss stopped improving.
+                        if (
+                            convergence_threshold > 0
+                            and abs(prev_loss - loss_val) < convergence_threshold
+                        ):
+                            break
+                        prev_loss = loss_val
+
+                    with torch.no_grad():
+                        matrix.copy_(get_matrix())
+
+                    del good_input, good_output, bad_input, bad_output, optimizer
+                    empty_cache()
+
+        # Ensure base weights are reloaded on the next trial since they were modified in-place
+        self.needs_reload = True
+
     def generate(
         self,
         prompts: list[Prompt],
@@ -656,6 +901,9 @@ class Model:
             return_token_type_ids=False,
         ).to(self.model.device)
 
+        if self._is_diffusion_gemma() and "use_cache" in kwargs:
+            del kwargs["use_cache"]
+
         # FIXME: The type checker has been disabled here because of the extremely complex
         #        interplay between different generate() signatures and dynamic delegation.
         outputs = self.model.generate(
@@ -664,6 +912,9 @@ class Model:
             pad_token_id=self.tokenizer.pad_token_id,
             do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
         )  # ty:ignore[call-non-callable]
+
+        if not kwargs.get("return_dict_in_generate", False) and not isinstance(outputs, Tensor):
+            outputs = outputs.sequences if hasattr(outputs, "sequences") else outputs[0]
 
         return inputs, outputs
 
@@ -761,6 +1012,142 @@ class Model:
 
         return torch.cat(residuals, dim=0)
 
+    def get_module_io(
+        self,
+        prompts: list[Prompt],
+    ) -> ModuleIO:
+        module_io: ModuleIO = []
+        temporal_io: dict[int, dict[str, dict[int, dict[str, list[Tensor]]]]] = {}
+
+        def get_hook(
+            layer_index: int,
+            component: str,
+            module_index: int,
+        ):
+            def hook(
+                module: Module,
+                inputs: tuple[Tensor, ...],
+                outputs: Tensor,
+            ) -> None:
+                if layer_index not in temporal_io:
+                    temporal_io[layer_index] = {}
+
+                if component not in temporal_io[layer_index]:
+                    temporal_io[layer_index][component] = {}
+
+                if module_index not in temporal_io[layer_index][component]:
+                    temporal_io[layer_index][component][module_index] = {"inputs": [], "outputs": []}
+
+                input_tensor = inputs[0]
+                output_tensor = outputs
+
+                # Dimensional safety for standard dense (3D) vs flattened MoE tensors (2D).
+                if input_tensor.dim() == 3:
+                    input_tensor = input_tensor[:, -1, :]
+                
+                if output_tensor.dim() == 3:
+                    output_tensor = output_tensor[:, -1, :]
+
+                temporal_io[layer_index][component][module_index]["inputs"].append(input_tensor.detach().cpu())
+                temporal_io[layer_index][component][module_index]["outputs"].append(output_tensor.detach().cpu())
+
+            return hook
+
+        hook_handles: list[RemovableHandle] = []
+
+        for layer_index in range(len(self.get_layers())):
+            for component, modules in self.get_layer_modules(layer_index).items():
+                for module_index, module in enumerate(modules):
+                    hook_handles.append(
+                        module.register_forward_hook(
+                            get_hook(layer_index, component, module_index)
+                        )
+                    )
+
+        trajectory_steps = getattr(self.settings, "ara_trajectory_steps", 1)
+        self.generate(prompts, max_new_tokens=trajectory_steps)
+
+        for hook_handle in hook_handles:
+            hook_handle.remove()
+
+        for layer_index in range(len(temporal_io)):
+            module_io.append({})
+            for component, io_map in temporal_io[layer_index].items():
+                module_io[layer_index][component] = {}
+                for module_index, trajectory in io_map.items():
+                    if trajectory["inputs"]:
+                        try:
+                            avg_input = torch.stack(trajectory["inputs"]).mean(dim=0)
+                            avg_output = torch.stack(trajectory["outputs"]).mean(dim=0)
+                        except RuntimeError:
+                            # MoE experts may process varying token counts per step, causing stack() to fail
+                            # In this case, we concatenate across the temporal axis 
+                            avg_input = torch.cat(trajectory["inputs"], dim=0)
+                            avg_output = torch.cat(trajectory["outputs"], dim=0)
+                        
+                        module_io[layer_index][component][module_index] = (avg_input, avg_output)
+
+        return module_io
+
+    def get_module_io_batched(
+        self,
+        prompts: list[Prompt],
+    ) -> ModuleIO:
+        # Aggregating batch results is more complicated for module I/O
+        # than for other get_*_batched methods, because the structure of the results
+        # might differ between batches, as whether individual modules activate
+        # can depend on the prompt (in particular for MoE models).
+        # In practice, inhomogeneous results should be very rare, but to be fully
+        # generic, this logic is required.
+        module_io_batches: list[ModuleIO] = [
+            self.get_module_io(batch)
+            for batch in batchify(prompts, self.settings.batch_size)
+        ]
+
+        module_io: ModuleIO = []
+
+        for layer_index in range(len(self.get_layers())):
+            module_io.append({})
+
+            for module_io_batch in module_io_batches:
+                for component, io_map in module_io_batch[layer_index].items():
+                    if component not in module_io[layer_index]:
+                        module_io[layer_index][component] = {}
+
+                    for module_index in io_map:
+                        if module_index not in module_io[layer_index][component]:
+                            # This is a placeholder; the actual aggregation happens below.
+                            # We need to iterate over the batches twice because we don't
+                            # know in advance which components and module indices are present.
+                            module_io[layer_index][component][module_index] = (
+                                torch.empty(0),
+                                torch.empty(0),
+                            )
+
+            for component, io_map in module_io[layer_index].items():
+                for module_index in io_map:
+                    inputs_outputs = [
+                        module_io_batch[layer_index][component][module_index]
+                        for module_io_batch in module_io_batches
+                        if component in module_io_batch[layer_index]
+                        and module_index in module_io_batch[layer_index][component]
+                    ]
+                    input = torch.cat(
+                        [input_output[0] for input_output in inputs_outputs],
+                        dim=0,
+                    )
+                    output = torch.cat(
+                        [input_output[1] for input_output in inputs_outputs],
+                        dim=0,
+                    )
+
+                    # The key already exists, and replacing existing values
+                    # in a dictionary while iterating over the same dictionary
+                    # is safe in Python.
+                    module_io[layer_index][component][module_index] = (input, output)
+
+        return module_io
+
     def get_residuals_mean(self, prompts: list[Prompt]) -> Tensor:
         if not prompts:
             raise ValueError("prompts must not be empty")
@@ -788,31 +1175,46 @@ class Model:
     # We work with logprobs rather than probabilities for numerical stability
     # when computing the KL divergence.
     def get_logprobs(self, prompts: list[Prompt]) -> Tensor:
-        # We only generate one token, and we return the (log) probability distributions
-        # over the vocabulary at that token position, for each prompt.
-        _, outputs = self.generate(
-            prompts,
-            max_new_tokens=1,
-            output_logits=True,
-            return_dict_in_generate=True,
-            use_cache=False,
+        # We perform a manual forward pass over the inputs.
+        # This yields the logits for the next token at the last position,
+        # avoiding massive VRAM spikes in custom generate() implementations.
+        chats = [
+            [
+                {"role": "system", "content": prompt.system},
+                {"role": "user", "content": prompt.user},
+            ]
+            for prompt in prompts
+        ]
+
+        chat_prompts = cast(
+            list[str],
+            self.tokenizer.apply_chat_template(
+                chats,
+                add_generation_prompt=True,
+                tokenize=False,
+            ),
         )
 
-        # This cast is valid because GenerateDecoderOnlyOutput is the return type
-        # of model.generate with return_dict_in_generate=True.
-        outputs = cast(GenerateDecoderOnlyOutput, outputs)
-
-        # Logits for the first (only) generated token.
-        # Use raw logits, not processed generation scores; processors can insert
-        # -inf for suppressed tokens, which can make KL divergence evaluate to NaN.
-        # This cast is valid because we passed output_logits=True above.
-        logits = cast(tuple[FloatTensor], outputs.logits)[0]
+        if self.settings.response_prefix:
+            chat_prompts = [prompt + self.settings.response_prefix for prompt in chat_prompts]
+        
+        inputs = self.tokenizer(
+            chat_prompts,
+            return_tensors="pt",
+            padding=True,
+            return_token_type_ids=False,
+        ).to(self.model.device)
+        
+        with torch.no_grad():
+            forward_outputs = self.model(**inputs)
+            
+        logits = forward_outputs.logits[:, -1, :]
 
         # The returned tensor has shape (prompt, token).
         logprobs = F.log_softmax(logits, dim=-1)
 
         if self.settings.offload_outputs_to_cpu:
-            del outputs, logits
+            del logits
             logprobs = logprobs.cpu()
             empty_cache()
 
