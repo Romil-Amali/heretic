@@ -311,7 +311,7 @@ class Model:
 
     def get_merged_model(self) -> PreTrainedModel:
         if getattr(self.settings, "use_ara", False):
-            # ARA models do not use PEFT LoRA wrappers
+            # ARA models do not use PEFT LoRA wrappers.
             return self.model
             
         # Guard against calling this method at the wrong time.
@@ -365,21 +365,15 @@ class Model:
     def _is_diffusion_gemma(self) -> bool:
         return self.settings.model == "google/diffusiongemma-26B-A4B-it"
 
-    def _get_dg_encoder(self):
+    def _get_diffusion_gemma_encoder(self) -> Module:
         """Extract the encoder model for DiffusionGemma"""
         model = self.model
         if isinstance(model, PeftModel):
             model = model.base_model.model
         return model.model.encoder
 
-    def _get_dg_lm_head(self):
-        """Extract the lm_head for DiffusionGemma"""
-        model = self.model
-        if isinstance(model, PeftModel):
-            model = model.base_model.model
-        return model.lm_head
 
-    def snapshot_ara_weights(self):
+    def snapshot_ara_weights(self) -> None:
         """Snapshot weights of all abliterable modules to CPU for fast ARA reset."""
         self._ara_weight_snapshot = {}
         for layer_index in range(len(self.get_layers())):
@@ -389,7 +383,7 @@ class Model:
                     self._ara_weight_snapshot[key] = module.weight.data.detach().clone().cpu()
         print(f"* Snapshotted {len(self._ara_weight_snapshot)} module weights for fast reset")
 
-    def restore_ara_weights(self):
+    def restore_ara_weights(self) -> None:
         """Restore weights from CPU snapshot instead of full model reload."""
         assert self._ara_weight_snapshot is not None, "No ARA weight snapshot available"
         for layer_index in range(len(self.get_layers())):
@@ -473,7 +467,7 @@ class Model:
             model = model.base_model.model
 
         if self._is_diffusion_gemma():
-            encoder = self._get_dg_encoder()
+            encoder = self._get_diffusion_gemma_encoder()
             if hasattr(encoder, "language_model"):
                 lm = encoder.language_model
                 if hasattr(lm, "model") and hasattr(lm.model, "layers"):
@@ -739,7 +733,7 @@ class Model:
         bad_module_io: ModuleIO,
         parameters: ARAParameters,
         target_layers: set[int] | None = None,
-    ):
+    ) -> None:
         for layer_index in range(
             parameters.start_layer_index,
             parameters.end_layer_index,
